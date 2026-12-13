@@ -21,7 +21,7 @@ RUN python -m compileall -q --invalidation-mode unchecked-hash /app/src /app/mai
 FROM python:${PYTHON_TAG}
 ARG REVISION=unknown
 LABEL org.opencontainers.image.title="mailserver-mock" \
-      org.opencontainers.image.description="mail server mock" \
+      org.opencontainers.image.description="SMTP and IMAP mock server with HTTP API and web UI for integration tests" \
       org.opencontainers.image.version="0.1.0" \
       org.opencontainers.image.vendor="wlanboy" \
       org.opencontainers.image.source="https://github.com/wlanboy/mailserver_mock" \
