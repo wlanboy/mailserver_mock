@@ -1,7 +1,7 @@
 [project]
 name = "mailserver-mock"
 version = "0.1.0"
-description = "mail server mock"
+description = "SMTP and IMAP mock server with HTTP API and web UI for integration tests"
 readme = "README.md"
 authors = [
     { name = "wlanboy", email = "wlanboy@github.com" }
