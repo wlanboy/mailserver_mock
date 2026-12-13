@@ -6,7 +6,7 @@ implementiert, wie sich die Befehle im Detail verhalten und welche Teile des
 RFCs bewusst ausgelassen wurden. Ziel des Mocks ist **nicht** Vollständigkeit,
 sondern ein Server, der reale IMAP-Clients (z. B. `imaplib`, Jakarta Mail,
 Thunderbird) für Testzwecke bedienen kann, ohne eine echte Mailbox-Semantik
-(mehrere Ordner, `\Recent`, Push bei IDLE, ...) nachzubilden.
+(mehrere Ordner, `\Recent`, ...) nachzubilden.
 
 ## Session-Ablauf
 
@@ -19,9 +19,17 @@ Nach Verbindungsaufbau sendet der Server sofort eine Greeting-Zeile:
 Danach liest der Server zeilenweise Client-Kommandos im Format
 `<tag> <command> [args]` (RFC 3501 §2.2, "Client Protocol Sender"). Die Session
 merkt sich zwei Dinge: `auth` (eingeloggt) und `selected` (keine Mailbox,
-`READ-WRITE` nach `SELECT`, `READ-ONLY` nach `EXAMINE`). `CHECK`, `CLOSE` und
-`EXPUNGE` verlangen eine ausgewählte Mailbox. `FETCH`, `STORE` und `SEARCH`
-prüfen aus Kompatibilitätsgründen weiterhin nur `auth`.
+`READ-WRITE` nach `SELECT`, `READ-ONLY` nach `EXAMINE`). Welcher Zustand für
+welchen Befehl nötig ist, folgt RFC 3501 §3:
+
+| Zustand | Befehle |
+|---|---|
+| jederzeit | `CAPABILITY`, `LOGIN`, `AUTHENTICATE`, `LIST`, `NOOP`, `LOGOUT` |
+| eingeloggt | `SELECT`, `EXAMINE`, `STATUS`, `IDLE` |
+| Mailbox ausgewählt | `FETCH`, `STORE`, `SEARCH`, `UID`, `CHECK`, `CLOSE`, `EXPUNGE` |
+
+Ohne Login antwortet der Server mit `<tag> NO Authenticate first`, ohne
+ausgewählte Mailbox mit `<tag> BAD No mailbox selected`.
 
 ### Timeout und Zeilenlimits
 
@@ -43,15 +51,12 @@ prüfen aus Kompatibilitätsgründen weiterhin nur `auth`.
 Antwortet immer statisch mit:
 
 ```
-* CAPABILITY IMAP4rev1 AUTH=LOGIN
+* CAPABILITY IMAP4rev1 AUTH=PLAIN AUTH=LOGIN SASL-IR IDLE
 ```
 
-Es wird keine Server-Capability dynamisch aus dem tatsächlichen
-Funktionsumfang abgeleitet. `AUTH=LOGIN` in der Capability-Liste würde laut
-RFC 3501 §6.2.2 eigentlich bedeuten, dass der SASL-Mechanismus `LOGIN` über
-den Befehl `AUTHENTICATE` nutzbar ist — dieser Befehl ist im Mock **nicht**
-implementiert (siehe unten). Der eigentliche Login läuft ausschließlich über
-den separaten IMAP-Befehl `LOGIN`.
+Jede angekündigte Fähigkeit ist auch implementiert. Clients wie Jakarta Mail
+wählen anhand von `AUTH=...` den Weg über `AUTHENTICATE` statt `LOGIN` und
+nutzen IDLE nur, wenn `IDLE` in der Liste steht.
 
 ### LOGIN (RFC 3501 §6.2.3)
 
@@ -59,9 +64,8 @@ den separaten IMAP-Befehl `LOGIN`.
 a LOGIN "user" "pass"
 ```
 
-- Anführungszeichen werden entfernt, danach wird an Leerzeichen gesplittet.
-  Passwörter mit Leerzeichen oder die IMAP-Literal-Syntax (`{n}\r\n<bytes>`)
-  werden **nicht** unterstützt.
+- Benutzer und Passwort dürfen Atome, Quoted-Strings (mit `\"` und `\\`)
+  oder Literale (`{n}\r\n<bytes>`) sein.
 - Zugangsdaten werden gegen `users.json` geprüft (siehe
   [`users.py`](src/mailserver_mock/users.py)). Je nach `behavior`-Feld des
   Users:
@@ -75,6 +79,30 @@ a LOGIN "user" "pass"
     Verbindung bleibt aber offen (anders als bei SMTP, siehe `smtp.md`).
   - Unbekannter User oder falsches Passwort: `<tag> NO LOGIN failed`.
 
+### AUTHENTICATE (RFC 3501 §6.2.2)
+
+```
+a AUTHENTICATE PLAIN
++
+AHRlc3R1c2VyAHRlc3RwYXNz
+a OK AUTHENTICATE completed
+```
+
+Zwei SASL-Mechanismen:
+
+- `PLAIN` (RFC 4616): eine base64-kodierte Antwort `authzid NUL user NUL pass`.
+  Die Antwort darf nach RFC 4959 (`SASL-IR`) auch direkt hinter dem Befehl
+  stehen: `a AUTHENTICATE PLAIN AHRlc3R1c2VyAHRlc3RwYXNz`.
+- `LOGIN`: der Server fragt mit `+ VXNlcm5hbWU6` („Username:“) und
+  `+ UGFzc3dvcmQ6` („Password:“) nacheinander Benutzer und Passwort ab, beide
+  base64-kodiert.
+
+Danach gilt dasselbe wie bei `LOGIN`, einschließlich der Fehlerszenarien aus
+`users.json`. Die Antworten heißen dann `OK AUTHENTICATE completed` bzw.
+`NO AUTHENTICATE failed`. Schickt der Client statt einer Antwort `*`, bricht
+der Server mit `BAD AUTHENTICATE cancelled` ab. Andere Mechanismen
+(`CRAM-MD5`, `XOAUTH2`, ...) beantwortet er mit
+`NO Unsupported authentication mechanism`.
 ### LIST (RFC 3501 §6.3.8)
 
 Ignoriert die übergebenen Argumente (Referenz-Name, Mailbox-Pattern)
@@ -198,8 +226,8 @@ Die `ENVELOPE`-Struktur wird in
 [`storage.get_envelope`](src/mailserver_mock/storage.py) gebaut und folgt dem
 in RFC 3501 §7.4.2 definierten Format
 `(date subject from sender reply-to to cc bcc in-reply-to message-id)`.
-`sender` ist dabei gleich `from`, `cc`/`bcc`/`in-reply-to`/`message-id` sind
-immer `NIL`.
+Fehlende Header ergeben `NIL`. Ausnahme sind `sender` und `reply-to`: fehlen
+sie, übernehmen sie laut RFC den Wert von `from`.
 
 ### UID (RFC 3501 §6.4.8)
 
@@ -208,8 +236,8 @@ a UID FETCH <ids> <items>
 a UID SEARCH <criteria>
 ```
 
-`UID FETCH` wird an `_handle_fetch` durchgereicht, `UID SEARCH` an
-`_handle_search`, `UID STORE` an `_handle_store` (jeweils mit `is_uid=True`).
+`UID FETCH`, `UID SEARCH` und `UID STORE` laufen über dieselben Methoden wie
+die Varianten ohne `UID` (`_fetch`, `_search`, `_store` mit `is_uid=True`).
 `_resolve_messages` bildet Sequenznummern und UIDs aufeinander ab: Die
 Sequenznummern 1..N gehören zu den aufsteigend sortierten UIDs der
 vorhandenen `.eml`-Dateien. Lücken durch gelöschte Mails bleiben Lücken in
@@ -233,24 +261,50 @@ mit optionalem `.SILENT`-Suffix). Bei `.SILENT` wird die sonst übliche
 (`1`, `2:4`, `1,3:*`), ungültige Sets werden mit `BAD` abgelehnt. Nach
 `EXAMINE` antwortet `STORE` mit `NO Mailbox is read-only`.
 
+Lesen, Ändern und Schreiben der Flags laufen unter einem Lock. Schicken zwei
+Sessions gleichzeitig `+FLAGS`, bleiben beide Flags erhalten.
+
 ### SEARCH (RFC 3501 §6.4.4)
 
 ```
 a SEARCH <criteria>
 ```
 
-Die Suchkriterien werden **komplett ignoriert**. Der Server liefert immer
-alle vorhandenen Nachrichten-IDs von `1` bis `count_mails()`:
+Die Auswertung steht in
+[`imap_search.py`](src/mailserver_mock/imap_search.py). Unterstützt werden:
+
+| Kriterium | Bedeutung |
+|---|---|
+| `ALL` | jede Mail |
+| `SEEN`, `ANSWERED`, `FLAGGED`, `DELETED`, `DRAFT` und die `UN...`-Varianten | Systemflags |
+| `KEYWORD <flag>`, `UNKEYWORD <flag>` | eigene Flags, z. B. `$Important` |
+| `NEW`, `OLD`, `RECENT` | ohne `\Recent`-Tracking: `NEW` = ungelesen, `OLD` = alle, `RECENT` = keine |
+| `FROM`, `TO`, `CC`, `BCC`, `SUBJECT <text>` | Teilstring im dekodierten Header |
+| `HEADER <feld> <text>` | Teilstring in einem beliebigen Header; leerer Text = Feld vorhanden |
+| `BODY <text>` | Teilstring in allen Text-Parts außer Anhängen |
+| `TEXT <text>` | Teilstring in Headern und Body |
+| `SINCE`, `BEFORE`, `ON <datum>` | Empfangsdatum (mtime der `.eml`, UTC), Format `1-Feb-2026` |
+| `SENTSINCE`, `SENTBEFORE`, `SENTON <datum>` | Datum aus dem `Date`-Header |
+| `LARGER <n>`, `SMALLER <n>` | Größe der Rohnachricht in Bytes |
+| `UID <set>`, `<set>` | UIDs bzw. Sequenznummern |
+| `NOT <k>`, `OR <k1> <k2>`, `(<k1> <k2> ...)` | Verneinung, Oder, Gruppe |
+
+Mehrere Kriterien hintereinander werden UND-verknüpft. Textvergleiche
+ignorieren Groß-/Kleinschreibung und laufen auf dem dekodierten Inhalt:
+RFC-2047-Header, Base64 und Quoted-Printable sowie der Charset der Text-Parts
+sind aufgelöst. `SUBJECT Grüße` findet also auch
+`Subject: =?utf-8?q?Gr=C3=BC=C3=9Fe?=`. Suchstrings dürfen als Literal kommen.
+
+Ein vorangestelltes `CHARSET UTF-8` oder `CHARSET US-ASCII` wird akzeptiert,
+andere Zeichensätze lehnt der Server mit `NO [BADCHARSET (UTF-8 US-ASCII)]` ab.
+Unbekannte oder unvollständige Kriterien beantwortet er mit `BAD`, statt sie
+zu überspringen: aus `NOT SEEN` würde sonst stillschweigend `SEEN`.
 
 ```
-* SEARCH 1 2 3 ...
+a SEARCH OR (UNSEEN FROM alice) SUBJECT rechnung
+* SEARCH 2 5
 a OK SEARCH completed
 ```
-
-Das heißt: `SEARCH UNSEEN`, `SEARCH FROM "x@y"`, `SEARCH SINCE <date>` usw.
-verhalten sich alle identisch zu `SEARCH ALL`. Für Tests, die nur prüfen
-wollen "sind Mails da / wie viele", reicht das; für Tests, die eine echte
-Filterlogik erwarten, nicht.
 
 ### IDLE (RFC 2177)
 
@@ -261,12 +315,16 @@ DONE
 a OK IDLE terminated
 ```
 
-Der Server sendet die Continuation-Response `+ idling`, blockiert dann auf
-einer einzelnen `readline()` (die vom Client gesendete `DONE`-Zeile) und
-schließt danach mit `OK` ab. Es werden **keine** echten asynchronen
-Push-Benachrichtigungen (z. B. `* <n> EXISTS` bei neu eintreffender Mail
-während des Idle) gesendet — IDLE ist hier reines Protokoll-Stubbing, kein
-funktionierendes Event-Push.
+Nach `+ idling` prüft der Server einmal pro Sekunde die Mailbox. Neue Mails
+meldet er sofort als `* <n> EXISTS`, gelöschte als `* <n> EXPUNGE`, genau wie
+bei `NOOP`. Sobald der Client `DONE` schickt, beendet der Server IDLE mit
+`<tag> OK IDLE terminated`. Kommt etwas anderes als `DONE`, antwortet er mit
+`<tag> BAD Expected DONE`.
+
+Ohne ausgewählte Mailbox ist IDLE erlaubt, meldet aber nichts. Schickt der
+Client während IDLE nichts, gilt nach `IMAP_TIMEOUT` Sekunden derselbe
+Autologout wie sonst auch (`* BYE`). Clients erneuern IDLE laut RFC 2177
+spätestens alle 29 Minuten und bleiben damit unter dem Default von 30 Minuten.
 
 ### NOOP und CHECK (RFC 3501 §6.1.2, §6.4.1)
 
@@ -318,12 +376,11 @@ Entspricht dem RFC, danach wird die Verbindung geschlossen.
 ## Nicht implementierte Befehle
 
 Folgende IMAP4rev1-Standardbefehle existieren im Mock nicht und werden über
-den generischen `else`-Zweig mit `<tag> BAD Unknown command` beantwortet:
+werden mit `<tag> BAD Unknown command` beantwortet:
 
 | Befehl | RFC-Referenz | Warum nicht implementiert |
 |---|---|---|
 | `STARTTLS` | RFC 3501 §6.2.1 | Mock ist nur für lokale/Test-Verbindungen gedacht, keine TLS-Terminierung nötig. |
-| `AUTHENTICATE` | RFC 3501 §6.2.2 | Login läuft ausschließlich über den einfacheren `LOGIN`-Befehl mit Klartext-Zugangsdaten; SASL-Mechanismen (`LOGIN`, `PLAIN`, `CRAM-MD5`, ...) sind nicht nötig, da es sich nicht um einen sicherheitskritischen Server handelt. Die `AUTH=LOGIN`-Angabe in `CAPABILITY` ist daher etwas irreführend, wird aber von den meisten getesteten Clients (`imaplib.login()`) ignoriert. |
 | `CREATE` / `DELETE` / `RENAME` | RFC 3501 §6.3.3–6.3.5 | Es gibt nur eine feste Mailbox (`INBOX`); Mailbox-Verwaltung ist out of scope. |
 | `SUBSCRIBE` / `UNSUBSCRIBE` / `LSUB` | RFC 3501 §6.3.6/6.3.7/6.3.9 | Keine Mehrfach-Mailbox-Verwaltung vorhanden. |
 | `APPEND` | RFC 3501 §6.3.11 | Mails werden ausschließlich per SMTP eingeliefert, nicht direkt per IMAP hochgeladen. |
@@ -338,8 +395,6 @@ den generischen `else`-Zweig mit `<tag> BAD Unknown command` beantwortet:
   (`{octet-count}\r\n`) werden vorher eingelesen und als Quoted-String in die
   Zeile eingesetzt; nicht-synchronisierende Literale (`{n+}`, RFC 7888) gibt es
   nicht.
-- **Lockerer Selected-State.** `FETCH`/`STORE`/`SEARCH` funktionieren auch
-  ohne vorheriges `SELECT`, geprüft wird nur der Login.
 - **Sequenznummern sind nicht eingefroren.** Ein echter Server hält die
   Nummerierung einer Session stabil, bis er Änderungen per `EXISTS`/`EXPUNGE`
   gemeldet hat. Der Mock rechnet bei jedem Befehl mit dem aktuellen Inhalt von

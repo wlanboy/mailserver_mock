@@ -89,8 +89,7 @@ Unterstützt **beide** Varianten aus RFC 4954 §4:
   `334 ` (leerer Prompt) → Client sendet die base64-kodierte Antwort in der
   nächsten Zeile.
 
-  Diese zweite Form wird explizit unterstützt, weil sie u. a. von Jakarta
-  Mail / Spring Boot Mail Sender so genutzt wird (siehe Kommentar im Code).
+  Diese zweite Form nutzen u. a. Jakarta Mail und der Spring Boot Mail Sender.
 
 Die dekodierte Payload wird als `\x00`-getrennte 3-Feld-Struktur
 (`authzid\x00authcid\x00passwd`) erwartet, wie in RFC 4616 §2 definiert.
@@ -108,7 +107,7 @@ reagiert:
 |---|---|---|
 | `normal` | `235 Authentication successful` | offen, authentifiziert |
 | `quota` | `235 Authentication successful` | offen, authentifiziert, aber `DATA` liefert später einen konfigurierten Fehler (siehe unten) |
-| `too_many` / `timeout` | nach `delay_seconds` Wartezeit: konfigurierbare Antwort, Default `421 4.7.0 Service not available, closing transmission channel` | **wird vom Server geschlossen** (`return` in `handle()`) |
+| `too_many` / `timeout` | nach `delay_seconds` Wartezeit: konfigurierbare Antwort, Default `421 4.7.0 Service not available, closing transmission channel` | **wird vom Server geschlossen** (der Handler liefert `_CLOSE`) |
 | unbekannter User / falsches Passwort | `535 Authentication failed` | offen, nicht authentifiziert, Client kann erneut `AUTH` versuchen |
 
 Die `421`/`451`-Antworten samt SMTP-Enhanced-Status-Code (RFC 3463) werden
@@ -140,6 +139,8 @@ RCPT TO:<rcpt@example.com>
   `AUTH` an. `EHLO` kündigt `AUTH LOGIN PLAIN` trotzdem an. Meldet sich ein
   Client an, gilt weiter das `behavior` aus `users.json`; ein fehlgeschlagenes
   `AUTH` (`535`) blockiert die anschließende Transaktion nicht.
+- Fehlt der Doppelpunkt (`MAIL <a@b>` statt `MAIL FROM:<a@b>`), antwortet der
+  Server mit `501 Syntax error`. Groß-/Kleinschreibung des Verbs ist egal.
 - Der komplette Rest der Zeile nach `MAIL FROM:`/`RCPT TO:` wird
   **unverarbeitet als String übernommen** — keine Prüfung auf
   spitze Klammern (`<...>`), keine Adress-Syntaxvalidierung, keine
@@ -232,7 +233,9 @@ Danach wird die Verbindung serverseitig geschlossen.
 | Weitere `AUTH`-Mechanismen (`CRAM-MD5`, `XOAUTH2`, ...) | RFC 4954 / diverse | Nur `LOGIN` und `PLAIN` werden von den referenzierten Test-Clients (`smtplib`, Jakarta Mail) genutzt; weitere Mechanismen bringen für Testzwecke keinen Mehrwert. |
 
 Jeder unbekannte Befehl (inkl. der oben genannten) wird generisch mit
-`502 Command not implemented` beantwortet (RFC 5321 §4.2.4).
+`502 Command not implemented` beantwortet (RFC 5321 §4.2.4). Ein unbekannter
+`AUTH`-Mechanismus bekommt `504 5.5.4 Unrecognized authentication type`
+(RFC 4954 §4).
 
 ## Weitere Vereinfachungen
 

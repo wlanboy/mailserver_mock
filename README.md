@@ -15,7 +15,8 @@ Minimaler SMTP- und IMAP-Mock-Server für lokale Tests, in reinem Python
 
 Standard-Zugangsdaten: `testuser` / `testpass`
 
-Alle Werte lassen sich per Umgebungsvariable überschreiben:
+Alle Werte lassen sich per Umgebungsvariable überschreiben, die Defaults stehen in
+[`config.py`](src/mailserver_mock/config.py):
 `SMTP_HOST`, `SMTP_PORT`, `IMAP_HOST`, `IMAP_PORT`, `HTTP_HOST`, `HTTP_PORT`, `MAIL_USER`, `MAIL_PASS`, `MAIL_DIR`, `USERS_FILE`.
 
 Weitere Einstellungen:
@@ -63,13 +64,16 @@ SASL-Continuation, wie z. B. Jakarta Mail/Spring Boot es nutzt), `MAIL FROM`,
 `QUIT`, Auth-Pflicht vor `MAIL FROM`/`RCPT TO`/`DATA`, mehrere Mails pro
 Session.
 
-**IMAP:** `CAPABILITY`, `LOGIN`, `LIST`, `SELECT` (mit `UIDVALIDITY`/`UIDNEXT`/`UNSEEN`),
-`EXAMINE`, `STATUS`, `FETCH`, `UID FETCH`, `UID SEARCH`, `UID STORE`, `STORE`
-(`FLAGS`/`+FLAGS`/`-FLAGS`, inkl. `.SILENT`), `SEARCH`, `NOOP`, `CHECK`, `EXPUNGE`,
-`CLOSE`, `IDLE`, `LOGOUT`. `FETCH` liefert nur die angefragten Items (`FLAGS`, `UID`,
-`ENVELOPE`, `INTERNALDATE`, `RFC822*`, `BODY[...]` inkl. `HEADER.FIELDS` und Partial,
-`BODYSTRUCTURE`) und setzt `\Seen` implizit, außer bei `BODY.PEEK[...]` (RFC 3501 §6.4.5).
-`NOOP` meldet neue Mails als `* n EXISTS`.
+**IMAP:** `CAPABILITY`, `LOGIN`, `AUTHENTICATE` (`PLAIN` inkl. SASL-IR, `LOGIN`),
+`LIST`, `SELECT` (mit `UIDVALIDITY`/`UIDNEXT`/`UNSEEN`), `EXAMINE`, `STATUS`, `FETCH`,
+`UID FETCH`, `UID SEARCH`, `UID STORE`, `STORE` (`FLAGS`/`+FLAGS`/`-FLAGS`, inkl.
+`.SILENT`), `SEARCH`, `NOOP`, `CHECK`, `EXPUNGE`, `CLOSE`, `IDLE`, `LOGOUT`. `FETCH`
+liefert nur die angefragten Items (`FLAGS`, `UID`, `ENVELOPE`, `INTERNALDATE`, `RFC822*`,
+`BODY[...]` inkl. `HEADER.FIELDS` und Partial, `BODYSTRUCTURE`) und setzt `\Seen`
+implizit, außer bei `BODY.PEEK[...]` (RFC 3501 §6.4.5). `SEARCH` kennt Flags, `NOT`,
+`OR`, Klammern, Header- und Volltextsuche auf dekodiertem Inhalt sowie Datums- und
+Größenkriterien. `NOOP` und `IDLE` melden neue Mails als `* n EXISTS` und gelöschte als
+`* n EXPUNGE`.
 
 **HTTP:** kleine JSON-API und Web-UI nach dem Vorbild von MailHog/Mailpit,
 siehe [HTTP-API & Web-UI](#http-api--web-ui).
