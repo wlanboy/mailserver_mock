@@ -1,31 +1,35 @@
-"""Minimaler IMAP4rev1-Mock: LOGIN, LIST, SELECT/EXAMINE, STATUS, FETCH, UID, STORE,
-SEARCH, NOOP, CHECK, EXPUNGE, CLOSE, IDLE, LOGOUT."""
+"""Minimaler IMAP4rev1-Mock: LOGIN, AUTHENTICATE, LIST, SELECT/EXAMINE, STATUS, FETCH,
+UID, STORE, SEARCH, NOOP, CHECK, EXPUNGE, CLOSE, IDLE, LOGOUT."""
 import logging
-import os
 import re
+import select
 import shlex
 import socketserver
 import time
-from email import message_from_string
+from collections.abc import Callable
+from typing import Any
 
-from . import connection, imap_fetch, storage, users
+from . import config, connection, imap_fetch, imap_search, storage, users
 
-IMAP_HOST = os.environ.get("IMAP_HOST", "127.0.0.1")
-IMAP_PORT = int(os.environ.get("IMAP_PORT", "1143"))
-# RFC 3501 §5.4: Autologout frühestens nach 30 Minuten Inaktivität. Das passt
-# auch zu IDLE, das Clients laut RFC 2177 spätestens alle 29 Minuten erneuern.
-IMAP_TIMEOUT = connection.env_timeout("IMAP_TIMEOUT", "1800")
+# Während IDLE prüft der Server in diesem Abstand auf neue oder gelöschte Mails.
+_IDLE_POLL_SECONDS = 1.0
+
+_CAPABILITIES = "IMAP4rev1 AUTH=PLAIN AUTH=LOGIN SASL-IR IDLE"
 
 logger = logging.getLogger(__name__)
 
 
-def _format_response_code(cfg, default_code, default_message):
+class _ClientGone(Exception):
+    """Client hat die Verbindung mitten in einem mehrzeiligen Dialog geschlossen."""
+
+
+def _format_response_code(cfg: dict[str, Any], default_code: str, default_message: str) -> str:
     code = cfg.get("response_code", default_code)
     message = cfg.get("message", default_message)
     return f"[{code}] {message}"
 
 
-def _parse_seq_id(s, max_id):
+def _parse_seq_id(s: str, max_id: int) -> int:
     if s == "*":
         return max_id
     try:
@@ -38,7 +42,7 @@ _SEQ_NUM = r"(?:[1-9][0-9]*|\*)"
 _SEQ_SET_RE = re.compile(rf"^{_SEQ_NUM}(?::{_SEQ_NUM})?(?:,{_SEQ_NUM}(?::{_SEQ_NUM})?)*$")
 
 
-def _parse_seq_set(seq_set, max_id):
+def _parse_seq_set(seq_set: str, max_id: int) -> list[int]:
     """Parst IMAP-Sequence-Sets: "1", "1:*", "2:4", "1,3,5:7"."""
     ids = []
     for part in seq_set.split(","):
@@ -59,7 +63,7 @@ def _parse_seq_set(seq_set, max_id):
     return sorted(set(ids))
 
 
-def _resolve_messages(seq_set, uids, is_uid):
+def _resolve_messages(seq_set: str, uids: list[int], is_uid: bool) -> list[tuple[int, int]]:
     """Bildet ein Sequence-Set auf (Sequenznummer, UID)-Paare ab.
 
     ``uids`` ist ``storage.list_ids()``: Sequenznummer n gehört zu ``uids[n-1]``.
@@ -73,61 +77,28 @@ def _resolve_messages(seq_set, uids, is_uid):
     return [(n, uids[n - 1]) for n in _parse_seq_set(seq_set, len(uids))]
 
 
-_FLAG_SEARCH_KEYS = {
-    "ANSWERED": "\\Answered",
-    "DELETED": "\\Deleted",
-    "DRAFT": "\\Draft",
-    "FLAGGED": "\\Flagged",
-    "SEEN": "\\Seen",
-}
-_TEXT_SEARCH_KEYS = {
-    "SUBJECT": "Subject",
-    "FROM": "From",
-    "TO": "To",
-    "CC": "Cc",
-    "BCC": "Bcc",
-}
-
-
 _LITERAL_RE = re.compile(r"\{(\d+)\}$")
 # Gilt für die ganze Kommandozeile samt aller Literale, nicht pro Literal.
 _MAX_LITERAL_SIZE = 64 * 1024
 
 
-def _quote_literal(data):
+def _quote_literal(data: str) -> str:
     """Wandelt Literal-Inhalt in einen IMAP-Quoted-String um.
 
-    Die Escapes (``\\`` und ``\"``) versteht ``shlex.split`` im POSIX-Modus
-    genauso wie ein IMAP-Parser, die Handler sehen danach nur noch Quoted-Strings.
+    Die Escapes (``\\`` und ``\"``) verstehen ``shlex.split`` im POSIX-Modus und
+    der SEARCH-Tokenizer genauso wie ein IMAP-Parser, die Handler sehen danach
+    nur noch Quoted-Strings.
     """
     return '"' + data.replace("\\", "\\\\").replace('"', '\\"') + '"'
-
-
-def _tokenize_search(args):
-    try:
-        return shlex.split(args)
-    except ValueError:
-        return args.split()
-
-
-def _search_text_matches(msg_id, key, needle):
-    text = storage.load_mail(msg_id).decode("utf-8", errors="replace")
-    msg = message_from_string(text)
-    if key == "TEXT":
-        haystack = text
-    elif key == "BODY":
-        haystack = str(msg.get_payload() or "")
-    else:
-        haystack = msg.get(_TEXT_SEARCH_KEYS[key], "")
-    return needle in haystack.lower()
 
 
 _SYSTEM_FLAGS = "\\Answered \\Flagged \\Deleted \\Seen \\Draft"
 _READ_WRITE = "READ-WRITE"
 _READ_ONLY = "READ-ONLY"
+_STORE_ACTIONS = ("FLAGS", "FLAGS.SILENT", "+FLAGS", "+FLAGS.SILENT", "-FLAGS", "-FLAGS.SILENT")
 
 # Mindestzustand für ein Kommando (RFC 3501 §3): jederzeit, nach LOGIN oder
-# nach SELECT/EXAMINE. Die Prüfung macht handle() vor dem Aufruf des Handlers.
+# nach SELECT/EXAMINE. Die Prüfung macht _session() vor dem Aufruf des Handlers.
 _ANY = "any"
 _AUTH = "authenticated"
 _SELECTED = "selected"
@@ -136,14 +107,25 @@ _SELECTED = "selected"
 _CLOSE = object()
 
 
+def _add_seen(flags: list[str]) -> list[str]:
+    return flags if "\\Seen" in flags else [*flags, "\\Seen"]
+
+
 class IMAPHandler(socketserver.StreamRequestHandler):
     # setup() setzt damit settimeout() auf dem Client-Socket.
-    timeout = IMAP_TIMEOUT
+    timeout = config.IMAP_TIMEOUT
 
-    def _write(self, msg):
+    auth: bool
+    quota_error: dict[str, Any] | None
+    selected: str | None  # None, _READ_WRITE (SELECT) oder _READ_ONLY (EXAMINE)
+    known_uids: list[int]  # UIDs, die der Client nach dem letzten Bericht kennt
+
+    # --- Ein-/Ausgabe ---------------------------------------------------------
+
+    def _write(self, msg: str) -> None:
         self.wfile.write((msg + "\r\n").encode("utf-8"))
 
-    def _read(self):
+    def _read(self) -> tuple[str | None, bool]:
         """Liest eine Zeile (höchstens connection.MAX_LINE Bytes) und meldet Überlänge mit.
 
         Rückgabe ``(line, too_long)``; ``line`` ist ``None`` bei Verbindungsende.
@@ -153,7 +135,33 @@ class IMAPHandler(socketserver.StreamRequestHandler):
             return None, False
         return line.decode("utf-8", errors="replace"), too_long
 
-    def _read_command(self):
+    def _read_continuation(self, tag: str) -> str | None:
+        """Liest eine Client-Antwort auf ``+``; ``None`` bei zu langer Zeile (BAD gesendet)."""
+        line, too_long = self._read()
+        if line is None:
+            raise _ClientGone
+        if too_long:
+            self._write(f"{tag} BAD Line too long")
+            return None
+        return line.strip()
+
+    def _input_pending(self) -> bool:
+        """True, wenn der Client etwas geschickt hat, ohne zu blockieren.
+
+        Prüft zuerst den Lesepuffer von ``rfile`` (dort kann schon ein
+        ``DONE`` liegen, das der Socket nicht mehr meldet), dann den Socket.
+        """
+        sock = self.connection
+        sock.setblocking(False)
+        try:
+            if self.rfile.peek(1):  # type: ignore[attr-defined]  # BufferedReader
+                return True
+        finally:
+            sock.settimeout(self.timeout)
+        readable, _, _ = select.select([sock], [], [], 0)
+        return bool(readable)
+
+    def _read_command(self) -> str | None:
         """Liest eine Kommandozeile samt synchronisierender Literale (``{n}``).
 
         Endet die Zeile auf ``{n}``, bestätigt der Server mit ``+ Ready``, liest
@@ -187,9 +195,14 @@ class IMAPHandler(socketserver.StreamRequestHandler):
             line = line[: match.start()] + literal + rest.rstrip("\r\n")
         return line
 
-    def handle(self):
+    # --- Sitzung ----------------------------------------------------------------
+
+    def handle(self) -> None:
         try:
             self._session()
+        except (_ClientGone, ConnectionError):
+            # Client hat die Verbindung geschlossen oder zurückgesetzt, auch mitten in einer Antwort.
+            pass
         except TimeoutError:
             logger.info("client idle for %ss, closing connection", self.timeout)
             try:
@@ -197,13 +210,13 @@ class IMAPHandler(socketserver.StreamRequestHandler):
             except OSError:
                 pass
 
-    def _session(self):
+    def _session(self) -> None:
         self._write("* OK IMAP4rev1 Service Ready")
 
         self.auth = False
         self.quota_error = None
-        self.selected = None  # None, _READ_WRITE (SELECT) oder _READ_ONLY (EXAMINE)
-        self.known_uids = []  # UIDs, die der Client nach dem letzten Bericht kennt
+        self.selected = None
+        self.known_uids = []
 
         while True:
             line = self._read_command()
@@ -235,14 +248,14 @@ class IMAPHandler(socketserver.StreamRequestHandler):
             if handler(self, tag, cmd, args) is _CLOSE:
                 return
 
-    # --- Kommandos ohne eigene Logik -----------------------------------------
+    # --- Kommandos ------------------------------------------------------------
     # Alle Handler haben die Signatur (tag, cmd, args), siehe _COMMANDS.
 
-    def _cmd_capability(self, tag, cmd, args):
-        self._write("* CAPABILITY IMAP4rev1 AUTH=LOGIN")
+    def _cmd_capability(self, tag: str, cmd: str, args: str) -> None:
+        self._write(f"* CAPABILITY {_CAPABILITIES}")
         self._write(f"{tag} OK CAPABILITY completed")
 
-    def _cmd_login(self, tag, cmd, args):
+    def _cmd_login(self, tag: str, cmd: str, args: str) -> None:
         try:
             a = shlex.split(args)
         except ValueError:
@@ -250,55 +263,102 @@ class IMAPHandler(socketserver.StreamRequestHandler):
         if len(a) != 2:
             self._write(f"{tag} BAD LOGIN syntax")
             return
-        self._handle_login(tag, a[0], a[1])
+        self._login(tag, a[0], a[1])
 
-    def _cmd_list(self, tag, cmd, args):
+    def _cmd_authenticate(self, tag: str, cmd: str, args: str) -> None:
+        """SASL PLAIN (RFC 4616, auch mit Initial-Response nach RFC 4959) und LOGIN."""
+        mechanism, _, initial = args.strip().partition(" ")
+        mechanism = mechanism.upper()
+        if mechanism == "PLAIN":
+            if not initial:
+                self._write("+ ")
+                initial = self._read_continuation(tag)
+                if initial is None:
+                    return
+            if initial == "*":
+                self._write(f"{tag} BAD AUTHENTICATE cancelled")
+                return
+            credentials = connection.parse_sasl_plain(initial)
+            if credentials is None:
+                self._write(f"{tag} NO AUTHENTICATE failed")
+                return
+        elif mechanism == "LOGIN":
+            values = []
+            for challenge in (connection.SASL_LOGIN_USER, connection.SASL_LOGIN_PASS):
+                self._write(f"+ {challenge}")
+                response = self._read_continuation(tag)
+                if response is None:
+                    return
+                if response == "*":
+                    self._write(f"{tag} BAD AUTHENTICATE cancelled")
+                    return
+                values.append(connection.b64decode_text(response))
+            credentials = (values[0], values[1])
+        else:
+            self._write(f"{tag} NO Unsupported authentication mechanism")
+            return
+        self._login(tag, *credentials, command="AUTHENTICATE")
+
+    def _cmd_list(self, tag: str, cmd: str, args: str) -> None:
         self._write('* LIST (\\HasNoChildren) "/" "INBOX"')
         self._write(f"{tag} OK LIST completed")
 
-    def _cmd_noop(self, tag, cmd, args):
+    def _cmd_noop(self, tag: str, cmd: str, args: str) -> None:
         self._report_changes()
         self._write(f"{tag} OK NOOP completed")
 
-    def _cmd_check(self, tag, cmd, args):
+    def _cmd_check(self, tag: str, cmd: str, args: str) -> None:
         self._report_changes()
         self._write(f"{tag} OK CHECK completed")
 
-    def _cmd_close(self, tag, cmd, args):
+    def _cmd_close(self, tag: str, cmd: str, args: str) -> None:
         if self.selected == _READ_WRITE:
             self._expunge_deleted()  # CLOSE löscht ohne EXPUNGE-Antworten
         self.selected = None
         self.known_uids = []
         self._write(f"{tag} OK CLOSE completed")
 
-    def _cmd_idle(self, tag, cmd, args):
+    def _cmd_idle(self, tag: str, cmd: str, args: str) -> None:
+        """RFC 2177: meldet neue und gelöschte Mails, bis der Client ``DONE`` schickt.
+
+        Der Server prüft alle ``_IDLE_POLL_SECONDS`` die Mailbox. Ohne Eingabe
+        endet IDLE nach IMAP_TIMEOUT mit ``* BYE`` (über TimeoutError in handle()).
+        """
         self._write("+ idling")
-        self._read()  # liest das "DONE" des Clients
+        deadline = time.monotonic() + self.timeout if self.timeout else None
+        while not self._input_pending():
+            self._report_changes()
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                raise TimeoutError
+            wait = _IDLE_POLL_SECONDS if remaining is None else min(_IDLE_POLL_SECONDS, remaining)
+            select.select([self.connection], [], [], wait)
+        line, _ = self._read()
+        if line is None:
+            raise _ClientGone
+        if line.strip().upper() != "DONE":
+            self._write(f"{tag} BAD Expected DONE")
+            return
+        self._report_changes()
         self._write(f"{tag} OK IDLE terminated")
 
-    def _cmd_logout(self, tag, cmd, args):
+    def _cmd_logout(self, tag: str, cmd: str, args: str) -> object:
         self._write("* BYE IMAP server logging out")
         self._write(f"{tag} OK LOGOUT completed")
         return _CLOSE
 
-    # --- Kommandos mit eigener Logik -----------------------------------------
-
-    def _handle_login(self, tag, username, password):
+    def _login(self, tag: str, username: str, password: str, command: str = "LOGIN") -> None:
         account = users.find_user(username)
         if account is None or account.get("password") != password:
-            self._write(f"{tag} NO LOGIN failed")
+            self._write(f"{tag} NO {command} failed")
             return
 
         behavior = account.get("behavior", "normal")
-        if behavior == "normal":
+        if behavior in ("normal", "quota"):
             self.auth = True
-            self._write(f"{tag} OK LOGIN completed")
-            return
-
-        if behavior == "quota":
-            self.auth = True
-            self.quota_error = account.get("imap", {})
-            self._write(f"{tag} OK LOGIN completed")
+            if behavior == "quota":
+                self.quota_error = account.get("imap", {})
+            self._write(f"{tag} OK {command} completed")
             return
 
         # too_many / timeout: verzögerte temporäre Fehlerantwort statt Login-Erfolg
@@ -306,11 +366,11 @@ class IMAPHandler(socketserver.StreamRequestHandler):
         response = _format_response_code(account.get("imap", {}), "UNAVAILABLE", "Temporary failure, please try again later")
         self._write(f"{tag} NO {response}")
 
-    def _handle_select(self, tag, cmd):
+    def _cmd_select(self, tag: str, cmd: str, args: str) -> None:
         # Ein fehlgeschlagenes SELECT hebt die bisherige Auswahl auf (RFC 3501 §6.3.1).
         self.selected = None
         self.known_uids = []
-        if self.quota_error:
+        if self.quota_error is not None:
             self._write(f"{tag} NO {_format_response_code(self.quota_error, 'OVERQUOTA', 'Quota exceeded')}")
             return
 
@@ -334,7 +394,7 @@ class IMAPHandler(socketserver.StreamRequestHandler):
         self.known_uids = uids
         self._write(f"{tag} OK [{mode}] {cmd} completed")
 
-    def _report_changes(self):
+    def _report_changes(self) -> None:
         """Meldet Mails, die seit dem letzten Bericht verschwunden oder neu sind.
 
         Das ist der Grund, warum Clients NOOP schicken: neue Mails tauchen als
@@ -353,14 +413,14 @@ class IMAPHandler(socketserver.StreamRequestHandler):
             self._write(f"* {len(current)} EXISTS")
         self.known_uids = current
 
-    def _expunge_deleted(self):
+    def _expunge_deleted(self) -> list[int]:
         """Löscht alle Mails mit \\Deleted, liefert die zu meldenden Sequenznummern.
 
         Jede EXPUNGE-Antwort verschiebt die folgenden Nummern sofort um eins
         (RFC 3501 §7.4.1), daher wird der Versatz mitgezählt.
         """
         uids = storage.list_ids()
-        expunged = []
+        expunged: list[int] = []
         kept = []
         for seq, uid in enumerate(uids, start=1):
             if "\\Deleted" in storage.load_flags(uid) and storage.delete_mail(uid):
@@ -370,7 +430,7 @@ class IMAPHandler(socketserver.StreamRequestHandler):
         self.known_uids = kept
         return expunged
 
-    def _handle_expunge(self, tag):
+    def _cmd_expunge(self, tag: str, cmd: str, args: str) -> None:
         if self.selected == _READ_ONLY:
             self._write(f"{tag} NO Mailbox is read-only")
             return
@@ -379,7 +439,7 @@ class IMAPHandler(socketserver.StreamRequestHandler):
             self._write(f"* {seq} EXPUNGE")
         self._write(f"{tag} OK EXPUNGE completed")
 
-    def _handle_status(self, tag, args):
+    def _cmd_status(self, tag: str, cmd: str, args: str) -> None:
         paren_start = args.find("(")
         paren_end = args.rfind(")")
         if paren_start == -1 or paren_end == -1 or paren_end < paren_start:
@@ -399,40 +459,35 @@ class IMAPHandler(socketserver.StreamRequestHandler):
             "UNSEEN": unseen,
         }
 
-        result = []
-        for item in items:
-            key = item.upper()
-            if key in values:
-                result.append(f"{key} {values[key]}")
-
+        result = [f"{item.upper()} {values[item.upper()]}" for item in items if item.upper() in values]
         self._write(f'* STATUS "{mailbox}" ({" ".join(result)})')
         self._write(f"{tag} OK STATUS completed")
 
-    def _handle_uid(self, tag, args):
-        parts = args.split(" ", 1)
-        sub_fields = parts[0].split() if parts else []
-        if not sub_fields:
+    def _cmd_uid(self, tag: str, cmd: str, args: str) -> None:
+        sub, _, rest = args.strip().partition(" ")
+        sub = sub.upper()
+        if not sub:
             self._write(f"{tag} BAD UID syntax")
-            return
-        sub = sub_fields[0].upper()
-
-        if sub == "FETCH":
-            if len(parts) < 2:
-                self._write(f"{tag} BAD UID FETCH syntax")
-                return
-            self._handle_fetch(tag, parts[1], is_uid=True)
+        elif sub == "FETCH":
+            self._fetch(tag, rest, is_uid=True)
         elif sub == "SEARCH":
-            self._handle_search(tag, parts[1] if len(parts) > 1 else "", is_uid=True)
+            self._search(tag, rest, is_uid=True)
         elif sub == "STORE":
-            if len(parts) < 2:
-                self._write(f"{tag} BAD UID STORE syntax")
-                return
-            self._handle_store(tag, parts[1], is_uid=True)
+            self._store(tag, rest, is_uid=True)
         else:
             logger.warning("unhandled UID subcommand sub=%s args=%r", sub, args)
             self._write(f"{tag} BAD UID command not supported")
 
-    def _handle_fetch(self, tag, args, is_uid=False):
+    def _cmd_fetch(self, tag: str, cmd: str, args: str) -> None:
+        self._fetch(tag, args)
+
+    def _cmd_store(self, tag: str, cmd: str, args: str) -> None:
+        self._store(tag, args)
+
+    def _cmd_search(self, tag: str, cmd: str, args: str) -> None:
+        self._search(tag, args)
+
+    def _fetch(self, tag: str, args: str, is_uid: bool = False) -> None:
         fields = args.split(None, 1)
         if len(fields) < 2 or not _SEQ_SET_RE.match(fields[0]):
             self._write(f"{tag} BAD FETCH syntax")
@@ -450,8 +505,9 @@ class IMAPHandler(socketserver.StreamRequestHandler):
             flags = storage.load_flags(msg_id)
             flags_changed = mark_seen and "\\Seen" not in flags
             if flags_changed:
-                flags.append("\\Seen")
-                storage.save_flags(msg_id, flags)
+                flags = storage.update_flags(msg_id, _add_seen)
+                if flags is None:  # zwischendurch gelöscht
+                    continue
 
             message = imap_fetch.StoredMessage(msg_id)
             self.wfile.write(imap_fetch.render(seq, message, flags, items, include_uid=is_uid, include_flags=flags_changed))
@@ -469,120 +525,77 @@ class IMAPHandler(socketserver.StreamRequestHandler):
 
         self._write(f"{tag} OK FETCH completed")
 
-    def _handle_store(self, tag, args, is_uid=False):
+    def _store(self, tag: str, args: str, is_uid: bool = False) -> None:
         parts = args.split()
         if len(parts) < 3:
             self._write(f"{tag} BAD STORE syntax")
             return
         seq_set = parts[0]
         action = parts[1].upper()
-        flags_str = " ".join(parts[2:]).strip("()")
-        new_flags = flags_str.split()
+        new_flags = " ".join(parts[2:]).strip("()").split()
 
         if not _SEQ_SET_RE.match(seq_set):
             self._write(f"{tag} BAD STORE invalid sequence set")
             return
-        if action not in ("FLAGS", "FLAGS.SILENT", "+FLAGS", "+FLAGS.SILENT", "-FLAGS", "-FLAGS.SILENT"):
+        if action not in _STORE_ACTIONS:
             self._write(f"{tag} BAD STORE action")
             return
         if self.selected == _READ_ONLY:
             self._write(f"{tag} NO Mailbox is read-only")
             return
 
-        for seq, msg_id in _resolve_messages(seq_set, storage.list_ids(), is_uid):
-            current = storage.load_flags(msg_id)
+        def change(current: list[str]) -> list[str]:
             if action.startswith("+"):
-                for f in new_flags:
-                    if f not in current:
-                        current.append(f)
-            elif action.startswith("-"):
-                current = [f for f in current if f not in new_flags]
-            else:
-                current = list(new_flags)
+                return list(dict.fromkeys(current + new_flags))
+            if action.startswith("-"):
+                return [f for f in current if f not in new_flags]
+            return list(dict.fromkeys(new_flags))
 
-            storage.save_flags(msg_id, current)
-
-            if ".SILENT" not in action:
-                if is_uid:
-                    self._write(f"* {seq} FETCH (FLAGS ({' '.join(current)}) UID {msg_id})")
-                else:
-                    self._write(f"* {seq} FETCH (FLAGS ({' '.join(current)}))")
+        for seq, msg_id in _resolve_messages(seq_set, storage.list_ids(), is_uid):
+            current = storage.update_flags(msg_id, change)
+            if current is None or ".SILENT" in action:
+                continue
+            uid_part = f" UID {msg_id}" if is_uid else ""
+            self._write(f"* {seq} FETCH (FLAGS ({' '.join(current)}){uid_part})")
         self._write(f"{tag} OK STORE completed")
 
-    def _handle_search(self, tag, args="", is_uid=False):
-        """Wertet eine Teilmenge der RFC-3501-SEARCH-Kriterien aus.
+    def _search(self, tag: str, args: str, is_uid: bool = False) -> None:
+        """SEARCH nach RFC 3501 §6.4.4, Auswertung in imap_search.
 
-        Unterstützt: ALL, (UN)SEEN, (UN)ANSWERED, (UN)DELETED, (UN)FLAGGED,
-        (UN)DRAFT, NEW, OLD, RECENT, UID <seq-set>, SUBJECT/FROM/TO/CC/BCC/
-        BODY/TEXT <string> sowie nackte Sequence-Sets. Mehrere Kriterien
-        werden UND-verknüpft. NOT/OR/Datumskriterien werden nicht ausgewertet
-        (unbekannte Tokens filtern nicht, statt einen Fehler zu werfen).
-
-        Gefiltert wird auf (Sequenznummer, UID)-Paaren. Die Antwort enthält
-        Sequenznummern, bei ``UID SEARCH`` die UIDs.
+        Die Antwort enthält Sequenznummern, bei ``UID SEARCH`` die UIDs.
         """
-        uids = storage.list_ids()
-        ids = list(enumerate(uids, start=1))
-
-        tokens = _tokenize_search(args)
-        i = 0
-        while i < len(tokens):
-            key = tokens[i].upper()
-            if key == "ALL":
-                i += 1
-            elif key in _FLAG_SEARCH_KEYS:
-                flag = _FLAG_SEARCH_KEYS[key]
-                ids = [m for m in ids if flag in storage.load_flags(m[1])]
-                i += 1
-            elif key.startswith("UN") and key[2:] in _FLAG_SEARCH_KEYS:
-                flag = _FLAG_SEARCH_KEYS[key[2:]]
-                ids = [m for m in ids if flag not in storage.load_flags(m[1])]
-                i += 1
-            elif key == "NEW":
-                ids = [m for m in ids if "\\Seen" not in storage.load_flags(m[1])]
-                i += 1
-            elif key == "OLD":
-                i += 1  # kein \Recent-Tracking -> jede Mail gilt als "old"
-            elif key == "RECENT":
-                ids = []  # kein \Recent-Tracking -> nie ein Treffer
-                i += 1
-            elif key == "UID" and i + 1 < len(tokens):
-                wanted = {uid for _, uid in _resolve_messages(tokens[i + 1], uids, is_uid=True)}
-                ids = [m for m in ids if m[1] in wanted]
-                i += 2
-            elif key in _TEXT_SEARCH_KEYS or key in ("BODY", "TEXT"):
-                if i + 1 >= len(tokens):
-                    i += 1
-                    continue
-                needle = tokens[i + 1].lower()
-                ids = [m for m in ids if _search_text_matches(m[1], key, needle)]
-                i += 2
-            else:
-                seq = set(_parse_seq_set(tokens[i], len(uids)))
-                ids = [m for m in ids if m[0] in seq] if seq else ids
-                i += 1
-
-        self._write("* SEARCH " + " ".join(str(uid if is_uid else seq) for seq, uid in ids))
+        try:
+            matches = imap_search.search(args, storage.list_ids())
+        except imap_search.BadCharset:
+            self._write(f"{tag} NO [BADCHARSET (UTF-8 US-ASCII)] Unsupported charset")
+            return
+        except imap_search.SearchError as exc:
+            self._write(f"{tag} BAD SEARCH {exc}")
+            return
+        numbers = " ".join(str(m.uid if is_uid else m.seq) for m in matches)
+        self._write(f"* SEARCH {numbers}".rstrip())
         self._write(f"{tag} OK SEARCH completed")
 
 
-_COMMANDS = {
+_Handler = Callable[[IMAPHandler, str, str, str], object]
+_COMMANDS: dict[str, tuple[_Handler, str]] = {
     "CAPABILITY": (IMAPHandler._cmd_capability, _ANY),
     "LOGIN": (IMAPHandler._cmd_login, _ANY),
+    "AUTHENTICATE": (IMAPHandler._cmd_authenticate, _ANY),
     "LIST": (IMAPHandler._cmd_list, _ANY),
     "NOOP": (IMAPHandler._cmd_noop, _ANY),
     "LOGOUT": (IMAPHandler._cmd_logout, _ANY),
-    "SELECT": (lambda h, tag, cmd, args: h._handle_select(tag, cmd), _AUTH),
-    "EXAMINE": (lambda h, tag, cmd, args: h._handle_select(tag, cmd), _AUTH),
-    "STATUS": (lambda h, tag, cmd, args: h._handle_status(tag, args), _AUTH),
-    "UID": (lambda h, tag, cmd, args: h._handle_uid(tag, args), _AUTH),
-    "FETCH": (lambda h, tag, cmd, args: h._handle_fetch(tag, args), _AUTH),
-    "STORE": (lambda h, tag, cmd, args: h._handle_store(tag, args), _AUTH),
-    "SEARCH": (lambda h, tag, cmd, args: h._handle_search(tag, args), _AUTH),
+    "SELECT": (IMAPHandler._cmd_select, _AUTH),
+    "EXAMINE": (IMAPHandler._cmd_select, _AUTH),
+    "STATUS": (IMAPHandler._cmd_status, _AUTH),
     "IDLE": (IMAPHandler._cmd_idle, _AUTH),
+    "UID": (IMAPHandler._cmd_uid, _SELECTED),
+    "FETCH": (IMAPHandler._cmd_fetch, _SELECTED),
+    "STORE": (IMAPHandler._cmd_store, _SELECTED),
+    "SEARCH": (IMAPHandler._cmd_search, _SELECTED),
     "CHECK": (IMAPHandler._cmd_check, _SELECTED),
     "CLOSE": (IMAPHandler._cmd_close, _SELECTED),
-    "EXPUNGE": (lambda h, tag, cmd, args: h._handle_expunge(tag), _SELECTED),
+    "EXPUNGE": (IMAPHandler._cmd_expunge, _SELECTED),
 }
 
 
@@ -591,5 +604,6 @@ class IMAPServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
-def start_imap(host=IMAP_HOST, port=IMAP_PORT):
-    return IMAPServer((host, port), IMAPHandler)
+def start_imap(host: str | None = None, port: int | None = None) -> IMAPServer:
+    address = (host or config.IMAP_HOST, port if port is not None else config.IMAP_PORT)
+    return IMAPServer(address, IMAPHandler)

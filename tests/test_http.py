@@ -1,4 +1,5 @@
 """HTTP-API und Web-UI."""
+import os
 import unittest
 from unittest.mock import patch
 
@@ -11,7 +12,7 @@ from support import (
     start_servers,
 )
 
-from mailserver_mock import server, storage
+from mailserver_mock import config, http_server, server, storage
 
 setUpModule = start_servers
 
@@ -116,7 +117,7 @@ class HTTPApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(body, {"deleted": 3})
         self.assertEqual(storage.count_mails(), 0)
-        self.assertEqual(list(storage.MAIL_DIR.glob("*")), [])
+        self.assertEqual(list(config.MAIL_DIR.glob("*")), [])
         # IDs beginnen nach dem Reset wieder bei 1.
         smtp_send_mail("<a@b>", "<c@d>", "Subject: s\r\n\r\nx")
         self.assertEqual(storage.list_ids(), [1])
@@ -149,3 +150,33 @@ class HTTPApiTests(unittest.TestCase):
             self.assertIn(ctype, headers["Content-Type"])
         status, _, _ = http("/static/../http_server.py")
         self.assertEqual(status, 404)
+
+
+class HTTPSummaryCacheTests(unittest.TestCase):
+    def setUp(self):
+        reset_mails()
+
+    def test_cached_summary_follows_flags_and_file_changes(self):
+        smtp_send_mail("<a@b>", "<c@d>", "Subject: alt\r\n\r\nbody")
+        _, body = http_json("/mails")
+        self.assertEqual(body["mails"][0]["subject"], "alt")
+        self.assertFalse(body["mails"][0]["seen"])
+
+        storage.save_flags(1, ["\\Seen"])
+        _, body = http_json("/mails")
+        self.assertTrue(body["mails"][0]["seen"])
+
+        path = config.MAIL_DIR / "1.eml"
+        stat = path.stat()
+        path.write_bytes(b"Subject: neu und laenger\r\n\r\nbody")
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+        _, body = http_json("/mails")
+        self.assertEqual(body["mails"][0]["subject"], "neu und laenger")
+
+    def test_cache_drops_deleted_mails(self):
+        smtp_send_mail("<a@b>", "<c@d>", "x")
+        http_json("/mails")
+        self.assertIn(1, http_server._summary_cache)  # noqa: SLF001 - Cache-Interna prüfen
+        http("/mails/1", method="DELETE")
+        http_json("/mails")
+        self.assertNotIn(1, http_server._summary_cache)  # noqa: SLF001 - Cache-Interna prüfen

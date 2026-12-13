@@ -2,6 +2,7 @@
 
 Orientiert an der gosmtp-Referenz (imap_test.go).
 """
+import base64
 import time
 import unittest
 from unittest.mock import patch
@@ -21,7 +22,7 @@ from support import (
     write_line,
 )
 
-from mailserver_mock import connection, imap_server, storage
+from mailserver_mock import config, connection, imap_server, storage
 
 setUpModule = start_servers
 
@@ -571,7 +572,7 @@ class IMAPSequenceGapTests(unittest.TestCase):
             client.logout()
 
         self.assertEqual(storage.load_flags(3), [r"\Seen", r"\Flagged"])
-        self.assertEqual(sorted(p.name for p in storage.MAIL_DIR.glob("*.flags")), ["1.flags", "3.flags"])
+        self.assertEqual(sorted(p.name for p in config.MAIL_DIR.glob("*.flags")), ["1.flags", "3.flags"])
 
 
 class IMAPStoreSeqSetTests(unittest.TestCase):
@@ -601,12 +602,12 @@ class IMAPStoreSeqSetTests(unittest.TestCase):
         self.assertEqual(storage.load_flags(1), [r"\Seen"])
         self.assertEqual(storage.load_flags(2), [r"\Flagged"])
         self.assertEqual(storage.load_flags(3), [r"\Flagged"])
-        self.assertEqual(sorted(p.name for p in storage.MAIL_DIR.glob("*.flags")), ["1.flags", "2.flags", "3.flags"])
+        self.assertEqual(sorted(p.name for p in config.MAIL_DIR.glob("*.flags")), ["1.flags", "2.flags", "3.flags"])
 
     def test_store_rejects_path_traversal(self):
         reset_mails()
         smtp_send_mail("<a@b>", "<c@d>", "body")
-        evil = storage.MAIL_DIR.parent.parent / "evil.flags"
+        evil = config.MAIL_DIR.parent.parent / "evil.flags"
         sock, r, w = dial((IMAP_HOST, IMAP_PORT))
         try:
             imap_login(r, w)
@@ -619,12 +620,12 @@ class IMAPStoreSeqSetTests(unittest.TestCase):
         finally:
             sock.close()
         self.assertFalse(evil.exists())
-        self.assertEqual([p.name for p in storage.MAIL_DIR.glob("*.flags")], ["1.flags"])
+        self.assertEqual([p.name for p in config.MAIL_DIR.glob("*.flags")], ["1.flags"])
 
     def test_storage_rejects_non_integer_ids(self):
         for bad in ("1:1", "../../evil", 0, -1, True):
             with self.assertRaises(ValueError):
-                storage.load_flags(bad)
+                storage.load_flags(bad)  # pyright: ignore[reportArgumentType]  # absichtlich falsche Typen
 
 
 class IMAPLimitTests(unittest.TestCase):
@@ -662,3 +663,189 @@ class IMAPLimitTests(unittest.TestCase):
                 self.assertEqual(b"", r.readline())
             finally:
                 sock.close()
+
+
+class IMAPAuthenticateTests(unittest.TestCase):
+    """AUTHENTICATE PLAIN/LOGIN, wie Jakarta Mail es bei AUTH=... in CAPABILITY nutzt."""
+
+    def test_capability_lists_mechanisms_and_idle(self):
+        sock, r, w = dial((IMAP_HOST, IMAP_PORT))
+        try:
+            read_line(r)
+            write_line(w, "A1 CAPABILITY")
+            caps = read_line(r).split()
+            for cap in ("IMAP4rev1", "AUTH=PLAIN", "AUTH=LOGIN", "SASL-IR", "IDLE"):
+                self.assertIn(cap, caps)
+        finally:
+            sock.close()
+
+    def test_imaplib_authenticate_plain(self):
+        import imaplib
+
+        client = imaplib.IMAP4(IMAP_HOST, IMAP_PORT)
+        try:
+            typ, _ = client.authenticate("PLAIN", lambda _: b"\0testuser\0testpass")
+            self.assertEqual(typ, "OK")
+            self.assertEqual(client.select("INBOX")[0], "OK")
+        finally:
+            client.logout()
+
+    def test_authenticate_plain_with_initial_response(self):
+        sock, r, w = dial((IMAP_HOST, IMAP_PORT))
+        try:
+            read_line(r)
+            token = base64.b64encode(b"\0testuser\0testpass").decode()
+            write_line(w, f"A1 AUTHENTICATE PLAIN {token}")
+            self.assertEqual("A1 OK AUTHENTICATE completed", read_line(r))
+        finally:
+            sock.close()
+
+    def test_authenticate_login(self):
+        sock, r, w = dial((IMAP_HOST, IMAP_PORT))
+        try:
+            read_line(r)
+            write_line(w, "A1 AUTHENTICATE LOGIN")
+            self.assertEqual("+ VXNlcm5hbWU6", read_line(r))
+            write_line(w, base64.b64encode(b"testuser").decode())
+            self.assertEqual("+ UGFzc3dvcmQ6", read_line(r))
+            write_line(w, base64.b64encode(b"testpass").decode())
+            self.assertEqual("A1 OK AUTHENTICATE completed", read_line(r))
+        finally:
+            sock.close()
+
+    def test_authenticate_wrong_password_cancel_and_unknown_mechanism(self):
+        sock, r, w = dial((IMAP_HOST, IMAP_PORT))
+        try:
+            read_line(r)
+            token = base64.b64encode(b"\0testuser\0falsch").decode()
+            write_line(w, f"A1 AUTHENTICATE PLAIN {token}")
+            self.assertEqual("A1 NO AUTHENTICATE failed", read_line(r))
+            write_line(w, "A2 AUTHENTICATE PLAIN")
+            self.assertEqual("+", read_line(r))
+            write_line(w, "*")
+            self.assertEqual("A2 BAD AUTHENTICATE cancelled", read_line(r))
+            write_line(w, "A3 AUTHENTICATE CRAM-MD5")
+            self.assertEqual("A3 NO Unsupported authentication mechanism", read_line(r))
+            write_line(w, "A4 SELECT INBOX")
+            self.assertEqual("A4 NO Authenticate first", read_line(r))
+        finally:
+            sock.close()
+
+    def test_authenticate_applies_user_behavior(self):
+        user = {"username": "q", "password": "p", "behavior": "quota", "imap": {}}
+        with patch("mailserver_mock.imap_server.users.find_user", return_value=user):
+            sock, r, w = dial((IMAP_HOST, IMAP_PORT))
+            try:
+                read_line(r)
+                write_line(w, "A1 AUTHENTICATE PLAIN " + base64.b64encode(b"\0q\0p").decode())
+                self.assertEqual("A1 OK AUTHENTICATE completed", read_line(r))
+                write_line(w, "A2 SELECT INBOX")
+                self.assertIn("OVERQUOTA", read_line(r))
+            finally:
+                sock.close()
+
+
+class IMAPIdleTests(unittest.TestCase):
+    def setUp(self):
+        reset_mails()
+        poll = patch.object(imap_server, "_IDLE_POLL_SECONDS", 0.05)
+        poll.start()
+        self.addCleanup(poll.stop)
+
+    def test_idle_pushes_new_mail_and_expunge(self):
+        smtp_send_mail("<a@b>", "<c@d>", "eins")
+        sock, r, w = dial((IMAP_HOST, IMAP_PORT))
+        try:
+            imap_login(r, w)
+            imap_select(r, w, "A2")
+            write_line(w, "A3 IDLE")
+            self.assertEqual("+ idling", read_line(r))
+            smtp_send_mail("<a@b>", "<c@d>", "zwei")
+            self.assertEqual("* 2 EXISTS", read_line(r))
+            storage.delete_mail(1)
+            self.assertEqual("* 1 EXPUNGE", read_line(r))
+            write_line(w, "DONE")
+            self.assertEqual("A3 OK IDLE terminated", read_line(r))
+            write_line(w, "A4 NOOP")
+            self.assertEqual("A4 OK NOOP completed", read_line(r))
+        finally:
+            sock.close()
+
+    def test_done_in_same_packet_is_seen(self):
+        """Ein DONE, das schon im Lesepuffer liegt, darf IDLE nicht hängen lassen."""
+        sock, r, w = dial((IMAP_HOST, IMAP_PORT))
+        try:
+            imap_login(r, w)
+            w.write(b"A2 IDLE\r\nDONE\r\n")
+            w.flush()
+            self.assertEqual("+ idling", read_line(r))
+            self.assertEqual("A2 OK IDLE terminated", read_line(r))
+        finally:
+            sock.close()
+
+    def test_idle_times_out_with_bye(self):
+        with patch.object(imap_server.IMAPHandler, "timeout", 0.3):
+            sock, r, w = dial((IMAP_HOST, IMAP_PORT))
+            try:
+                read_line(r)
+                write_line(w, "A1 LOGIN testuser testpass")
+                read_line(r)
+                write_line(w, "A2 IDLE")
+                self.assertEqual("+ idling", read_line(r))
+                self.assertEqual("* BYE Autologout; idle for too long", read_line(r))
+            finally:
+                sock.close()
+
+    def test_wrong_continuation(self):
+        sock, r, w = dial((IMAP_HOST, IMAP_PORT))
+        try:
+            imap_login(r, w)
+            write_line(w, "A2 IDLE")
+            read_line(r)
+            write_line(w, "A3 NOOP")
+            self.assertEqual("A2 BAD Expected DONE", read_line(r))
+        finally:
+            sock.close()
+
+
+class IMAPStateTests(unittest.TestCase):
+    def test_message_commands_require_selected_mailbox(self):
+        """RFC 3501 §6.4: FETCH, STORE, SEARCH und UID nur im Selected State."""
+        reset_mails()
+        smtp_send_mail("<a@b>", "<c@d>", "x")
+        sock, r, w = dial((IMAP_HOST, IMAP_PORT))
+        try:
+            imap_login(r, w)
+            for i, cmd in enumerate(("FETCH 1 FLAGS", r"STORE 1 +FLAGS (\Seen)", "SEARCH ALL", "UID FETCH 1 FLAGS")):
+                write_line(w, f"B{i} {cmd}")
+                self.assertEqual(f"B{i} BAD No mailbox selected", read_line(r))
+            self.assertEqual([], storage.load_flags(1))
+        finally:
+            sock.close()
+
+    def test_concurrent_store_keeps_all_flags(self):
+        """STORE aus mehreren Sessions gleichzeitig: kein Flag geht verloren."""
+        import threading
+
+        reset_mails()
+        smtp_send_mail("<a@b>", "<c@d>", "x")
+        flags = [f"$Flag{i}" for i in range(10)]
+        barrier = threading.Barrier(len(flags))
+
+        def store(flag):
+            sock, r, w = dial((IMAP_HOST, IMAP_PORT))
+            try:
+                imap_login(r, w)
+                imap_select(r, w, "A2")
+                barrier.wait()
+                write_line(w, f"A3 STORE 1 +FLAGS.SILENT ({flag})")
+                read_line(r)
+            finally:
+                sock.close()
+
+        threads = [threading.Thread(target=store, args=(f,)) for f in flags]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(storage.load_flags(1)), sorted(flags))

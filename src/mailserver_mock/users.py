@@ -2,34 +2,30 @@
 
 Fehlt die Datei, wird ein einzelner Normal-User aus MAIL_USER/MAIL_PASS
 gebildet, damit bestehende Umgebungsvariablen-Konfigurationen weiterhin
-funktionieren.
+funktionieren. Die Datei wird bei jedem Login neu gelesen, Änderungen
+(z. B. ein aktualisierter ConfigMap-Mount) greifen ohne Neustart.
 """
 import json
-import os
-from pathlib import Path
+from typing import Any
 
-USERS_FILE = Path(os.environ.get("USERS_FILE", "users.json"))
+from . import config
 
-
-def _fallback_users():
-    return [
-        {
-            "username": os.environ.get("MAIL_USER", "testuser"),
-            "password": os.environ.get("MAIL_PASS", "testpass"),
-            "behavior": "normal",
-        }
-    ]
+User = dict[str, Any]
 
 
-def load_users():
-    if not USERS_FILE.exists():
+def _fallback_users() -> list[User]:
+    return [{"username": config.MAIL_USER, "password": config.MAIL_PASS, "behavior": "normal"}]
+
+
+def load_users() -> list[User]:
+    if not config.USERS_FILE.exists():
         return _fallback_users()
-    with open(USERS_FILE, "r", encoding="utf-8") as f:
+    with open(config.USERS_FILE, encoding="utf-8") as f:
         data = json.load(f)
     return data.get("users", [])
 
 
-def find_user(username):
+def find_user(username: str) -> User | None:
     for user in load_users():
         if user.get("username") == username:
             return user

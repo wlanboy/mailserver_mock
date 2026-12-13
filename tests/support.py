@@ -17,11 +17,11 @@ from typing import Any
 
 os.environ.setdefault("MAIL_DIR", tempfile.mkdtemp(prefix="mailserver_mock_tests_"))
 
-from mailserver_mock import server, storage  # noqa: E402
-from mailserver_mock.http_server import HTTP_HOST, HTTP_PORT  # noqa: E402
-from mailserver_mock.imap_server import IMAP_HOST, IMAP_PORT  # noqa: E402
-from mailserver_mock.smtp_server import SMTP_HOST, SMTP_PORT  # noqa: E402
+from mailserver_mock import config, server  # noqa: E402
 
+SMTP_HOST, SMTP_PORT = config.SMTP_HOST, config.SMTP_PORT
+IMAP_HOST, IMAP_PORT = config.IMAP_HOST, config.IMAP_PORT
+HTTP_HOST, HTTP_PORT = config.HTTP_HOST, config.HTTP_PORT
 
 
 def start_servers():
@@ -31,7 +31,7 @@ def start_servers():
 
 
 def reset_mails():
-    for p in storage.MAIL_DIR.glob("*"):
+    for p in config.MAIL_DIR.glob("*"):
         p.unlink()
 
 

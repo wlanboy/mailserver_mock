@@ -19,7 +19,7 @@ from support import (
     write_line,
 )
 
-from mailserver_mock import connection, smtp_server, storage
+from mailserver_mock import config, connection, smtp_server, storage
 
 setUpModule = start_servers
 
@@ -148,14 +148,14 @@ class SMTPTests(unittest.TestCase):
         finally:
             sock.close()
 
-    @patch.object(smtp_server, "SMTP_AUTH_REQUIRED", False)
+    @patch.object(config, "SMTP_AUTH_REQUIRED", False)
     def test_optional_auth_accepts_mail_without_login(self):
         reset_mails()
         with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=5) as client:
             client.sendmail("sender@example.com", ["rcpt@example.com"], "Subject: ohne Auth\r\n\r\nHallo")
         self.assertEqual(storage.count_mails(), 1)
 
-    @patch.object(smtp_server, "SMTP_AUTH_REQUIRED", False)
+    @patch.object(config, "SMTP_AUTH_REQUIRED", False)
     def test_optional_auth_still_applies_user_behavior(self):
         reset_mails()
         sock, r, w = dial((SMTP_HOST, SMTP_PORT))
@@ -365,7 +365,7 @@ class SMTPLimitTests(unittest.TestCase):
         sock, r, w = dial((SMTP_HOST, SMTP_PORT))
         try:
             read_line(r)
-            self.assertIn(f"SIZE {smtp_server.SMTP_MAX_MESSAGE_SIZE}", smtp_ehlo(r, w))
+            self.assertIn(f"SIZE {config.SMTP_MAX_MESSAGE_SIZE}", smtp_ehlo(r, w))
         finally:
             sock.close()
 
@@ -373,7 +373,7 @@ class SMTPLimitTests(unittest.TestCase):
         sock, r, w = dial((SMTP_HOST, SMTP_PORT))
         try:
             smtp_login(r, w)
-            write_line(w, f"MAIL FROM:<a@b> SIZE={smtp_server.SMTP_MAX_MESSAGE_SIZE + 1}")
+            write_line(w, f"MAIL FROM:<a@b> SIZE={config.SMTP_MAX_MESSAGE_SIZE + 1}")
             self.assertTrue(read_line(r).startswith("552 5.3.4"))
             # Ohne gültiges MAIL FROM gibt es kein DATA.
             write_line(w, "RCPT TO:<c@d>")
@@ -407,7 +407,7 @@ class SMTPLimitTests(unittest.TestCase):
         reset_mails()
         sock, r, w = dial((SMTP_HOST, SMTP_PORT))
         try:
-            with patch.object(smtp_server, "SMTP_MAX_MESSAGE_SIZE", 100):
+            with patch.object(config, "SMTP_MAX_MESSAGE_SIZE", 100):
                 self._start_data(r, w)
                 for _ in range(10):
                     write_line(w, "x" * 50)
@@ -470,3 +470,40 @@ class SMTPLimitTests(unittest.TestCase):
                 self.assertEqual(b"", r.readline())
             finally:
                 sock.close()
+
+
+class SMTPSyntaxTests(unittest.TestCase):
+    def test_mail_and_rcpt_require_colon_syntax(self):
+        sock, r, w = dial((SMTP_HOST, SMTP_PORT))
+        try:
+            smtp_login(r, w)
+            write_line(w, "MAIL <a@b>")
+            self.assertTrue(read_line(r).startswith("501"))
+            write_line(w, "RCPT <c@d>")
+            self.assertTrue(read_line(r).startswith("501"))
+            write_line(w, "mail from:<a@b>")
+            self.assertEqual("250 OK", read_line(r))
+        finally:
+            sock.close()
+
+    def test_unknown_auth_mechanism(self):
+        sock, r, w = dial((SMTP_HOST, SMTP_PORT))
+        try:
+            read_line(r)
+            write_line(w, "AUTH CRAM-MD5")
+            self.assertEqual("504 5.5.4 Unrecognized authentication type", read_line(r))
+        finally:
+            sock.close()
+
+    def test_client_disconnect_during_auth(self):
+        sock, r, w = dial((SMTP_HOST, SMTP_PORT))
+        read_line(r)
+        write_line(w, "AUTH LOGIN")
+        read_line(r)
+        sock.close()
+        # Server bleibt erreichbar
+        sock, r, w = dial((SMTP_HOST, SMTP_PORT))
+        try:
+            self.assertTrue(read_line(r).startswith("220"))
+        finally:
+            sock.close()

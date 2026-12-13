@@ -12,7 +12,7 @@ from support import (
     start_servers,
 )
 
-from mailserver_mock import storage
+from mailserver_mock import config, storage
 
 setUpModule = start_servers
 
@@ -126,3 +126,69 @@ class EightBitMailTests(unittest.TestCase):
     def test_get_envelope_counts_original_bytes(self):
         env = storage.get_envelope(b"Subject: Gr\xfc\xdfe\r\nDate: x\r\n\r\nbody")
         self.assertEqual(storage.encode_response(env).split(b" ", 2)[1], b"{5}\r\nGr\xfc\xdfe")
+
+
+class EnvelopeFieldTests(unittest.TestCase):
+    """ENVELOPE nach RFC 3501 §7.4.2: zehn Felder, sender/reply-to fallen auf from zurück."""
+
+    def test_all_fields(self):
+        raw = (
+            b"Date: Tue, 03 Nov 2026 10:00:00 +0000\r\n"
+            b"Subject: s\r\n"
+            b"From: A <a@x.de>\r\n"
+            b"Sender: S <s@x.de>\r\n"
+            b"Reply-To: R <r@x.de>\r\n"
+            b"To: t@x.de\r\n"
+            b"Cc: c1@x.de, C2 <c2@x.de>\r\n"
+            b"Bcc: b@x.de\r\n"
+            b"In-Reply-To: <parent@x.de>\r\n"
+            b"Message-ID: <id@x.de>\r\n"
+            b"\r\nbody"
+        )
+        self.assertEqual(
+            storage.get_envelope(raw),
+            '("Tue, 03 Nov 2026 10:00:00 +0000" "s" (("A" NIL "a" "x.de")) (("S" NIL "s" "x.de"))'
+            ' (("R" NIL "r" "x.de")) ((NIL NIL "t" "x.de")) ((NIL NIL "c1" "x.de") ("C2" NIL "c2" "x.de"))'
+            ' ((NIL NIL "b" "x.de")) "<parent@x.de>" "<id@x.de>")',
+        )
+
+    def test_missing_fields(self):
+        env = storage.get_envelope(b"From: a@x.de\r\n\r\nbody")
+        from_ = '((NIL NIL "a" "x.de"))'
+        self.assertEqual(env, f"(NIL NIL {from_} {from_} {from_} NIL NIL NIL NIL NIL)")
+
+    def test_imaplib_reads_cc_and_message_id(self):
+        import imaplib
+
+        reset_mails()
+        smtp_send_mail("<a@b>", "<c@d>", "Cc: carol@example.com\r\nMessage-ID: <m1@example.com>\r\n\r\nbody")
+        client = imaplib.IMAP4(IMAP_HOST, IMAP_PORT)
+        try:
+            client.login("testuser", "testpass")
+            client.select("INBOX")
+            typ, data = client.fetch("1", "(ENVELOPE)")
+            self.assertEqual(typ, "OK")
+            assert isinstance(data[0], bytes)
+            self.assertIn(b'((NIL NIL "carol" "example.com"))', data[0])
+            self.assertIn(b'"<m1@example.com>")', data[0])
+        finally:
+            client.logout()
+
+
+class AtomicWriteTests(unittest.TestCase):
+    def setUp(self):
+        reset_mails()
+
+    def test_no_temp_files_remain(self):
+        msg_id = storage.save_mail("<a@b>", ["<c@d>"], b"x")
+        storage.save_flags(msg_id, ["\\Seen"])
+        storage.update_flags(msg_id, lambda f: [*f, "\\Flagged"])
+        names = sorted(p.name for p in config.MAIL_DIR.iterdir())
+        self.assertEqual(names, [".uidnext", "1.eml", "1.flags"])
+        self.assertEqual(storage.load_flags(msg_id), ["\\Seen", "\\Flagged"])
+
+    def test_update_flags_on_deleted_mail(self):
+        msg_id = storage.save_mail("<a@b>", ["<c@d>"], b"x")
+        storage.delete_mail(msg_id)
+        self.assertIsNone(storage.update_flags(msg_id, lambda f: [*f, "\\Seen"]))
+        self.assertFalse((config.MAIL_DIR / f"{msg_id}.flags").exists())
