@@ -9,6 +9,7 @@ Endpunkte:
 - ``DELETE /mails``           Alle Mails löschen (Reset zwischen Tests)
 - ``DELETE /mails/{id}``      Einzelne Mail löschen
 - ``GET    /``                Web-UI (statische Dateien aus ``static/``)
+- ``GET    /llms.txt``        Projektbeschreibung für LLMs (``text/plain``)
 
 Die API liest nur aus dem Storage und setzt keine IMAP-Flags.
 """
@@ -40,6 +41,7 @@ _STATIC_FILES = {
     "/static/app.css": ("app.css", "text/css; charset=utf-8"),
     "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/static/favicon.svg": ("favicon.svg", "image/svg+xml"),
+    "/llms.txt": ("llms.txt", "text/plain; charset=utf-8"),
 }
 
 # HTML-Mails werden im UI in einem <iframe sandbox srcdoc> gerendert, das diese

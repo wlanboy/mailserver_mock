@@ -1,0 +1,32 @@
+# mailserver-mock
+
+> Minimaler SMTP- und IMAP-Mock-Server in reinem Python mit HTTP-API und Web-UI für Integrationstests.
+
+Der Server nimmt Mails per SMTP an, legt sie als `.eml`-Dateien im Mail-Verzeichnis ab und stellt sie per IMAP und über eine JSON-API bereit. Er nutzt nur die Standardbibliothek. Test-User in `users.json` simulieren Fehlerszenarien wie Rate-Limit (`421`), Timeout (`451`) und Quota (`552`).
+
+Start mit `uv run mailserver-mock` oder im Container. Standardports: SMTP 1025, IMAP 1143, HTTP 8025. Standard-Zugangsdaten `testuser` / `testpass`. Konfiguration per Umgebungsvariablen: `SMTP_HOST`, `SMTP_PORT`, `SMTP_TIMEOUT`, `SMTP_MAX_MESSAGE_SIZE`, `SMTP_AUTH_REQUIRED`, `IMAP_HOST`, `IMAP_PORT`, `IMAP_TIMEOUT`, `HTTP_HOST`, `HTTP_PORT`, `MAIL_USER`, `MAIL_PASS`, `MAIL_DIR`, `USERS_FILE`. Die HTTP-API hat keine Anmeldung.
+
+## API
+
+- `GET /health`: Status von SMTP, IMAP und Mail-Verzeichnis als JSON (`status`, `checks`, `mails`), `200` oder `503`.
+- `GET /mails`: alle Mails, neueste zuerst, als JSON (`total`, `count`, `mails`). Die optionalen Filter `?to=`, `?from=` und `?subject=` suchen Teilstrings ohne Groß-/Kleinschreibung.
+- `GET /mails/{id}`: eine Mail als JSON mit Headern, `text`, `html`, Anhangsliste und Flags, `404` wenn unbekannt.
+- `GET /mails/{id}/raw`: Rohnachricht als `message/rfc822`.
+- `DELETE /mails`: alle Mails löschen, Antwort `{"deleted": n}`. Setzt die IDs auf 1 zurück und vergibt eine neue IMAP-`UIDVALIDITY`.
+- `DELETE /mails/{id}`: eine Mail löschen, `204` oder `404`.
+- `GET /`: Web-UI (statisches HTML, CSS und JS).
+- `GET /llms.txt`: diese Datei als `text/plain`.
+
+`{id}` entspricht der IMAP-UID. Die API setzt keine IMAP-Flags. Fehler kommen als JSON `{"error": "..."}`.
+
+## Dokumentation
+
+- [README.md](https://github.com/wlanboy/mailserver_mock/blob/main/README.md): Ports, Konfiguration, Test-User, HTTP-API, Docker und Helm
+- [src/smtp.md](https://github.com/wlanboy/mailserver_mock/blob/main/src/smtp.md): SMTP-Implementierung und bewusst ausgelassene Teile der RFCs
+- [src/imap.md](https://github.com/wlanboy/mailserver_mock/blob/main/src/imap.md): IMAP-Implementierung mit `FETCH`, `SEARCH`, `STORE` und `IDLE`
+- [users.json](https://github.com/wlanboy/mailserver_mock/blob/main/users.json): Test-User und Fehlerszenarien
+
+## Optional
+
+- [mailserver-mock-chart.md](https://github.com/wlanboy/mailserver_mock/blob/main/mailserver-mock-chart/mailserver-mock-chart.md): Helm-Chart mit Istio-TCP-Gateway
+- [scripts/send_test_mail.sh](https://github.com/wlanboy/mailserver_mock/blob/main/scripts/send_test_mail.sh): Testmail per curl über SMTP senden

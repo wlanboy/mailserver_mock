@@ -151,6 +151,13 @@ class HTTPApiTests(unittest.TestCase):
         status, _, _ = http("/static/../http_server.py")
         self.assertEqual(status, 404)
 
+    def test_llms_txt_is_served_as_plain_text(self):
+        status, headers, body = http("/llms.txt")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "text/plain; charset=utf-8")
+        self.assertTrue(body.startswith(b"# mailserver-mock\n"))
+        self.assertIn(b"GET /mails", body)
+
 
 class HTTPSummaryCacheTests(unittest.TestCase):
     def setUp(self):

@@ -119,6 +119,7 @@ angekommen ist, ohne IMAP zu sprechen:
 | `GET`    | `/mails/{id}/raw`  | Rohe Nachricht als `message/rfc822` |
 | `DELETE` | `/mails`           | Alle Mails löschen (Reset zwischen Tests), Antwort `{"deleted": n}` |
 | `DELETE` | `/mails/{id}`      | Eine Mail löschen, `204` bzw. `404` |
+| `GET`    | `/llms.txt`        | Projektbeschreibung für LLMs als `text/plain` (Quelle: `src/mailserver_mock/static/llms.txt`) |
 
 `{id}` entspricht der IMAP-UID bzw. dem Dateinamen `<id>.eml`. Die API setzt keine IMAP-Flags;
 `seen`/`flags` zeigen den aktuellen Stand aus IMAP. `DELETE /mails` setzt die IDs zurück auf 1
