@@ -271,16 +271,16 @@ jedem Login neu. Bei einem Bind-Mount (`-v ./data:/app/data`) kopiert Docker nic
 ### Chart installieren
 
 ```bash
-kubectl create namespace mailmock
-kubectl label namespace mailmock istio-injection=enabled --overwrite
-helm install mailserver-mock ./mailserver-mock-chart -n mailmock --create-namespace
+kubectl create namespace mailserver-mock
+kubectl label namespace mailserver-mock istio-injection=enabled --overwrite
+helm install mailserver-mock ./mailserver-mock-chart -n mailserver-mock --create-namespace
 ```
 
 ### Status prüfen
 
 ```bash
-helm status mailserver-mock -n mailmock
-kubectl get pods,svc,gateway,virtualservice -n mailmock
+helm status mailserver-mock -n mailserver-mock
+kubectl get pods,svc,gateway,virtualservice -n mailserver-mock
 ```
 
 Im Cluster kommt `users.json` aus einer ConfigMap (Default-Inhalt in `values.yaml`). Fehlerszenarien
@@ -289,7 +289,7 @@ lassen sich so ohne Rebuild ändern: `helm upgrade ... --set-file users.json=use
 ### Chart aktualisieren
 
 ```bash
-helm upgrade mailserver-mock ./mailserver-mock-chart -n mailmock
+helm upgrade mailserver-mock ./mailserver-mock-chart -n mailserver-mock
 ```
 
 Ein Deployment, das noch mit der Strategie `RollingUpdate` angelegt wurde, lässt sich nicht direkt auf
@@ -304,7 +304,7 @@ dieses Feld nicht. Der folgende Patch stellt die Strategie einmalig im Cluster u
 Upgrade wieder durch:
 
 ```bash
-kubectl -n mailmock patch deployment mailserver-mock --type=json -p '[
+kubectl -n mailserver-mock patch deployment mailserver-mock --type=json -p '[
   {"op":"remove","path":"/spec/strategy/rollingUpdate"},
   {"op":"replace","path":"/spec/strategy/type","value":"Recreate"}
 ]'
@@ -315,7 +315,7 @@ Der Patch lässt das Pod-Template unverändert und löst deshalb keinen Rollout 
 ### Deployment neu ausrollen
 
 ```bash
-kubectl rollout restart deployment/mailserver-mock -n mailmock
+kubectl rollout restart deployment/mailserver-mock -n mailserver-mock
 ```
 
 Alle vier Schritte (Image bauen/taggen/pushen, Helm-Upgrade, Rollout-Restart) fasst
@@ -360,10 +360,10 @@ exec 3<&- 3>&-
 Alternativ direkt aus einem Pod im Cluster gegen den `ClusterIP`-Service testen (kein Gateway nötig):
 
 ```bash
-kubectl run mailtest --rm -it --restart=Never -n mailmock --image=debian:stable-slim -- \
+kubectl run mailtest --rm -it --restart=Never -n mailserver-mock --image=debian:stable-slim -- \
   bash -c "apt-get update -qq && apt-get install -y -qq swaks >/dev/null && \
     swaks --to me@test.com --from you@test.com \
-      --server mailserver-mock-svc.mailmock.svc.cluster.local --port 1025 \
+      --server mailserver-mock-svc.mailserver-mock.svc.cluster.local --port 1025 \
       --auth-user testuser --auth-password testpass --body 'This is the email body'"
 ```
 

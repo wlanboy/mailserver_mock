@@ -24,11 +24,11 @@ echo "==> Push Image nach $IMAGE ..."
 docker push "$IMAGE"
 
 echo "==> Helm-Upgrade mailserver-mock ..."
-helm upgrade --install mailserver-mock ./mailserver-mock-chart -n mailmock \
+helm upgrade --install mailserver-mock ./mailserver-mock-chart -n mailserver-mock \
   --set image.repository="$REGISTRY/mailserver"
 
 echo "==> Rollout-Restart mailserver-mock ..."
-kubectl rollout restart deployment/mailserver-mock -n mailmock
+kubectl rollout restart deployment/mailserver-mock -n mailserver-mock
 
 echo
 echo "Fertig."

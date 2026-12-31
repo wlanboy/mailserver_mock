@@ -73,11 +73,11 @@ Container von außerhalb von `localhost` erreichbar ist (Default im Code ist `12
 ## Installation
 
 ```bash
-kubectl create namespace mailmock
-kubectl label namespace mailmock istio-injection=enabled --overwrite
-helm install mailserver-mock ./mailserver-mock-chart -n mailmock --create-namespace
+kubectl create namespace mailserver-mock
+kubectl label namespace mailserver-mock istio-injection=enabled --overwrite
+helm install mailserver-mock ./mailserver-mock-chart -n mailserver-mock --create-namespace
 
-kubectl get gateway,virtualservice -n mailmock
+kubectl get gateway,virtualservice -n mailserver-mock
 ```
 
 Das `istio-injection`-Label wird benötigt, damit der Pod einen Sidecar erhält (das Deployment-Template
@@ -86,8 +86,8 @@ setzt zwar `sidecar.istio.io/inject: "true"`, das greift aber nur bei aktivierte
 ## Upgrade
 
 ```bash
-helm upgrade mailserver-mock ./mailserver-mock-chart -n mailmock --create-namespace
-helm upgrade mailserver-mock ./mailserver-mock-chart -n mailmock --set image.tag=1.2.3
+helm upgrade mailserver-mock ./mailserver-mock-chart -n mailserver-mock --create-namespace
+helm upgrade mailserver-mock ./mailserver-mock-chart -n mailserver-mock --set image.tag=1.2.3
 ```
 
 ## Test-User / Fehlerszenarien anpassen
@@ -98,10 +98,10 @@ meist unter einer Minute):
 
 ```bash
 # Repo-users.json direkt übernehmen
-helm upgrade mailserver-mock ./mailserver-mock-chart -n mailmock --set-file users.json=users.json
+helm upgrade mailserver-mock ./mailserver-mock-chart -n mailserver-mock --set-file users.json=users.json
 
 # oder eigene Values-Datei mit users.config.users: [...]
-helm upgrade mailserver-mock ./mailserver-mock-chart -n mailmock -f my-users.yaml
+helm upgrade mailserver-mock ./mailserver-mock-chart -n mailserver-mock -f my-users.yaml
 ```
 
 Ein `-f` mit `users.config.users` ersetzt die Liste komplett (Helm merged Listen nicht).
@@ -109,7 +109,7 @@ Ein `-f` mit `users.config.users` ersetzt die Liste komplett (Helm merged Listen
 ## Deinstallation
 
 ```bash
-helm uninstall mailserver-mock -n mailmock
+helm uninstall mailserver-mock -n mailserver-mock
 ```
 
 > Der PVC (`pvc.name`) wird von Helm mit deinstalliert, da er Teil der gerenderten Ressourcen des
@@ -123,14 +123,14 @@ helm uninstall mailserver-mock -n mailmock
   (`mailmock.gmk.lan`) wirkt nur auf die HTTP- und HTTPS-Route für Web-UI und API.
 - **Web-UI ohne Authentifizierung**: Wie bei MailHog/Mailpit kann jeder, der `http://mailmock.gmk.lan/`
   bzw. `https://mailmock.gmk.lan/` erreicht, alle Test-Mails lesen und löschen. Bei Bedarf `istio.http.enabled: false` setzen und per
-  `kubectl port-forward svc/mailserver-mock-svc 8025 -n mailmock` zugreifen.
+  `kubectl port-forward svc/mailserver-mock-svc 8025 -n mailserver-mock` zugreifen.
 - **Istio Ingress-Gateway-Service**: Damit SMTP/IMAP von außerhalb des Clusters erreichbar sind, muss
   der `Service` des `istio-ingressgateway` (üblicherweise `LoadBalancer`) zusätzlich die Ports 1025 und
   1143 exponieren – das ist Cluster-Konfiguration und nicht Teil dieses Charts.
 - **DNS**: `mailmock.gmk.lan` muss auf die VIP/IP des Istio-Ingress-Gateways zeigen (analog zu
   `registry.gmk.lan`/`whisper.gmk.lan`).
 - Für Zugriff innerhalb des Clusters (z. B. aus anderen Pods im Mesh) reicht der ClusterIP-`Service`
-  direkt (`mailserver-mock-svc.mailmock.svc.cluster.local:1025`/`:1143`) – dafür ist kein Gateway nötig.
+  direkt (`mailserver-mock-svc.mailserver-mock.svc.cluster.local:1025`/`:1143`) – dafür ist kein Gateway nötig.
 
 ## Testen
 
